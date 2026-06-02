@@ -1,0 +1,254 @@
+# =============================================================================
+# .github/workflows/ci.yml
+#
+# Pipeline stages:
+#   1. validate   — Terraform fmt + validate on every PR
+#   2. security   — Trivy container scan + tfsec on every PR
+#   3. plan       — Terraform plan on every PR (output posted as PR comment)
+#   4. build      — Docker build + push to ECR on merge to main
+#   5. deploy     — Terraform apply on merge to main
+#
+# Required repository secrets:
+#   AWS_ROLE_ARN         — IAM role assumed via OIDC (no long-lived keys)
+#   AWS_REGION           — e.g. us-east-1
+#   TF_STATE_BUCKET      — S3 bucket name from bootstrap output
+#   TF_LOCK_TABLE        — DynamoDB table name from bootstrap output
+#
+# OIDC note: the pipeline uses OpenID Connect to authenticate with AWS instead
+# of storing static access keys as secrets. This is the recommended approach
+# for GitHub Actions (no key rotation needed, sessions expire automatically).
+# See: https://docs.github.com/en/actions/deployment/security-hardening-your-deployments/configuring-openid-connect-in-amazon-web-services
+# =============================================================================
+
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  TF_VERSION: "1.7.5"
+  PYTHON_VERSION: "3.12"
+  AWS_REGION: ${{ secrets.AWS_REGION }}
+  ECR_REPOSITORY: hello-platform-dev
+  TF_WORKING_DIR: terraform/environments/dev
+
+permissions:
+  id-token: write   # Required for OIDC token issuance.
+  contents: read
+  pull-requests: write  # Required to post plan output as PR comments.
+
+# ---------------------------------------------------------------------------
+# Job 1: Terraform Validate
+# ---------------------------------------------------------------------------
+jobs:
+  terraform-validate:
+    name: "Terraform: Format & Validate"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Format Check
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=hello-platform/dev/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_LOCK_TABLE }}"
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+  # ---------------------------------------------------------------------------
+  # Job 2: Security Scanning
+  # ---------------------------------------------------------------------------
+  security-scan:
+    name: "Security: Trivy + tfsec"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Scan Terraform IaC for misconfigurations.
+      - name: tfsec — Terraform security scanner
+        uses: aquasecurity/tfsec-action@v1.0.0
+        with:
+          working_directory: terraform/
+          soft_fail: true  # Non-blocking in dev; set to false for prod gates.
+
+      # Build the Docker image (without pushing) and scan for OS/package CVEs.
+      - name: Build Docker image for scanning
+        run: |
+          docker build -t hello-platform:scan ./app
+
+      - name: Trivy — container vulnerability scan
+        uses: aquasecurity/trivy-action@master
+        with:
+          image-ref: "hello-platform:scan"
+          format: "table"
+          exit-code: "0"        # Soft-fail in dev; set to "1" for prod gates.
+          ignore-unfixed: true
+          vuln-type: "os,library"
+          severity: "CRITICAL,HIGH"
+
+  # ---------------------------------------------------------------------------
+  # Job 3: Terraform Plan (PR only)
+  # ---------------------------------------------------------------------------
+  terraform-plan:
+    name: "Terraform: Plan"
+    runs-on: ubuntu-latest
+    if: github.event_name == 'pull_request'
+    needs: [terraform-validate]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=hello-platform/dev/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_LOCK_TABLE }}"
+
+      - name: Terraform Plan
+        id: plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform plan -no-color -out=tfplan 2>&1 | tee plan_output.txt
+          echo "exitcode=$?" >> $GITHUB_OUTPUT
+
+      - name: Post Plan to PR
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            const plan = fs.readFileSync('${{ env.TF_WORKING_DIR }}/plan_output.txt', 'utf8');
+            const maxLength = 65000;
+            const truncated = plan.length > maxLength
+              ? plan.substring(0, maxLength) + '\n\n... output truncated ...'
+              : plan;
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `## Terraform Plan\n\`\`\`hcl\n${truncated}\n\`\`\``
+            });
+
+  # ---------------------------------------------------------------------------
+  # Job 4: Build & Push Docker Image (main branch only)
+  # ---------------------------------------------------------------------------
+  build-and-push:
+    name: "Docker: Build & Push to ECR"
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    outputs:
+      image_tag: ${{ steps.meta.outputs.version }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Extract Docker metadata (tag = short SHA)
+        id: meta
+        run: |
+          SHORT_SHA=$(git rev-parse --short HEAD)
+          echo "version=v1.0.0-${SHORT_SHA}" >> $GITHUB_OUTPUT
+          echo "ecr_image=${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPOSITORY }}:v1.0.0-${SHORT_SHA}" >> $GITHUB_OUTPUT
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: ./app
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.ecr_image }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ---------------------------------------------------------------------------
+  # Job 5: Terraform Apply (main branch only, after Docker push)
+  # ---------------------------------------------------------------------------
+  terraform-apply:
+    name: "Terraform: Apply"
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    needs: [build-and-push]
+    environment: dev  # Requires manual approval in GitHub Environments settings.
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform init \
+            -backend-config="bucket=${{ secrets.TF_STATE_BUCKET }}" \
+            -backend-config="key=hello-platform/dev/terraform.tfstate" \
+            -backend-config="region=${{ env.AWS_REGION }}" \
+            -backend-config="dynamodb_table=${{ secrets.TF_LOCK_TABLE }}"
+
+      - name: Terraform Apply
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform apply -auto-approve \
+            -var="image_tag=${{ needs.build-and-push.outputs.image_tag }}"
